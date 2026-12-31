@@ -73,6 +73,7 @@ struct ContentView: View {
         NavigationStack {
             List {
                 Section("Stage 1 驗證") {
+                    LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
                     LabeledContent("狀態", value: link.stage.rawValue)
                     if let name = link.bandName { LabeledContent("手環", value: name) }
                     if let battery = link.battery {
@@ -89,14 +90,50 @@ struct ContentView: View {
                         pickingFolder = true
                     }
                     .disabled(loadingKeys)
-                    Button("連線＋握手＋讀電量") {
-                        log("按下連線（\(keys.count) 把候選鑰匙）")
+                    Button("掃描附近藍牙裝置") {
+                        log("按下掃描（\(keys.count) 把候選鑰匙），掃完點清單裡的手環連線")
                         link.connect(candidateKeys: keys.map(\.data))
                     }
                     .disabled(keys.isEmpty)
+                    if !link.candidates.isEmpty {
+                        Button("重新掃描裝置") {
+                            log("按下重新掃描")
+                            link.rescan()
+                        }
+                    }
                     Button("斷開", role: .destructive) { link.disconnect() }
                 } footer: {
-                    Text("選資料夾時，進到「小米運動健康」資料夾後按右上角「打開」即可，不用再點進子資料夾。先關 Mi Fitness 背景重新整理，不要解除配對、不要重置手環。AuthKey 只存這支手機的 Keychain，不上傳。")
+                    Text("按掃描後會列出附近藍牙裝置（已連線的也會列出），點你的手環才連線，不會自動連舊紀錄。選資料夾時，進到「小米運動健康」資料夾後按右上角「打開」即可。先關 Mi Fitness 背景重新整理，不要解除配對、不要重置手環。AuthKey 只存這支手機的 Keychain，不上傳。")
+                }
+                if !link.candidates.isEmpty {
+                    Section {
+                        ForEach(link.candidates) { candidate in
+                            Button {
+                                log("點選裝置：\(candidate.name)")
+                                link.select(candidate.id)
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(candidate.name)
+                                            .foregroundStyle(.primary)
+                                        Text(candidate.hint + (candidate.rssi.map { "・訊號 \($0)" } ?? ""))
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if link.bandName == candidate.name,
+                                       link.stage == .authenticated || link.stage == .connecting {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("附近裝置（點選連線）")
+                    } footer: {
+                        Text("你的手環是 Band 10，優先選標示「Band 10（建議）」的那台。")
+                    }
                 }
                 Section {
                     TextField("貼上 AuthKey（32 個十六進位字元）", text: $manualKey)
