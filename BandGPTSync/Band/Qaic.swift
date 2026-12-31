@@ -49,9 +49,9 @@ enum Qaic {
         var name: String?
     }
 
-    private static func basicInfo(fingerprint: Data?) -> PBWriter {
+    private static func basicInfo(package: String = packageName, fingerprint: Data?) -> PBWriter {
         var info = PBWriter()
-        info.string(1, packageName)
+        info.string(1, package)
         if let fingerprint, !fingerprint.isEmpty {
             info.bytes(2, fingerprint)
         }
@@ -82,19 +82,19 @@ enum Qaic {
     }
 
     /// 20/4 launch BandGPT. The uri looks ignored; send the usual hap uri.
-    static func launchCommand(fingerprint: Data?) -> Data {
+    static func launchCommand(package: String = packageName, fingerprint: Data?) -> Data {
         var launch = PBWriter()
-        launch.message(1, basicInfo(fingerprint: fingerprint))
-        launch.string(2, "hap://app/\(packageName)/pages/index")
+        launch.message(1, basicInfo(package: package, fingerprint: fingerprint))
+        launch.string(2, "hap://app/\(package)/pages/index")
         var inner = PBWriter()
         inner.message(6, launch)
         return command(subtype: Layout.launchSubtype, inner: inner)
     }
 
     /// 20/7 companion status: 1 online, 2 offline.
-    static func statusCommand(fingerprint: Data?, online: Bool) -> Data {
+    static func statusCommand(package: String = packageName, fingerprint: Data?, online: Bool) -> Data {
         var status = PBWriter()
-        status.message(1, basicInfo(fingerprint: fingerprint))
+        status.message(1, basicInfo(package: package, fingerprint: fingerprint))
         status.varint(2, online ? 1 : 2)
         var inner = PBWriter()
         inner.message(8, status)
@@ -102,9 +102,9 @@ enum Qaic {
     }
 
     /// 20/8 interconnect message, content as UTF-8 bytes.
-    static func messageCommand(fingerprint: Data?, json: String) -> Data {
+    static func messageCommand(package: String = packageName, fingerprint: Data?, json: String) -> Data {
         var content = PBWriter()
-        content.message(1, basicInfo(fingerprint: fingerprint))
+        content.message(1, basicInfo(package: package, fingerprint: fingerprint))
         content.bytes(2, Data(json.utf8))
         var inner = PBWriter()
         inner.message(9, content)

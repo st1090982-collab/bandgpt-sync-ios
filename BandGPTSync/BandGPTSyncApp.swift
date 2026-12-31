@@ -65,6 +65,7 @@ struct ContentView: View {
     @State private var apiModel = ""
     @State private var apiKeyInput = ""
     @State private var savedApi = ApiConfig(baseUrl: "", model: "", apiKey: "")
+    @State private var weatherCity = UserDefaults.standard.string(forKey: "weatherCity") ?? "台北"
 
     private static let vaultBandID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
@@ -196,6 +197,23 @@ struct ContentView: View {
                     Text("Stage 3 API 設定與代打")
                 } footer: {
                     Text("填好儲存後，手環 BandGPT 問問題時手機會自動代打 HTTPS 並回答案，不用 AstroBox。baseUrl / model / key 只存這支手機的 Keychain，畫面與 log 只顯示 key 末 4 碼。手環還沒存設定時，先在手環打開 BandGPT，再按「推 API 設定到手環」。")
+                }
+                Section {
+                    LabeledContent("同步狀態", value: link.weatherStatus)
+                    TextField("城市（例如 台北 / Taipei）", text: $weatherCity)
+                        .autocorrectionDisabled(true)
+                    Button("同步天氣到手環簡明天氣") {
+                        let city = weatherCity.trimmingCharacters(in: .whitespacesAndNewlines)
+                        UserDefaults.standard.set(city, forKey: "weatherCity")
+                        log("按下同步簡明天氣：\(city)")
+                        link.syncWeather(city: city)
+                    }
+                    .disabled(link.stage != .authenticated
+                              || weatherCity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text("簡明天氣同步")
+                } footer: {
+                    Text("不用 AstroBox、不用夸克的手機端：手機抓 Open-Meteo 天氣（免費免鑰匙），直接推給手環上的簡明天氣。先連手環到握手成功，再按同步；手環會自動跳出簡明天氣並更新。")
                 }
                 Section {
                     TextField("貼上 AuthKey（32 個十六進位字元）", text: $manualKey)

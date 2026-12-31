@@ -46,6 +46,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published var qaicLastReply: String?
     /// Stage 3 proxy state, shown in the UI.
     @Published var apiStatus = "尚未代打"
+    /// 簡明天氣 sync state, shown in the UI.
+    @Published var weatherStatus = "尚未同步"
 
     private static let fe95 = CBUUID(string: "FE95")
     private static let rxUUID = CBUUID(string: "005E") // notify
@@ -72,6 +74,9 @@ final class BandLink: NSObject, ObservableObject {
     private var qaicTimeoutTask: Task<Void, Never>?
     private var qaicAwaitingAck = false
     private var proxyInFlight: Set<String> = []
+    private var weatherFingerprint: Data?
+    private var weatherReady = false
+    private var weatherSyncing = false
 
     override init() {
         super.init()
@@ -297,11 +302,76 @@ final class BandLink: NSObject, ObservableObject {
     }
 
     private func learnFingerprint(package: String?, fingerprint: Data?, source: String) {
-        guard package == Qaic.packageName, let fingerprint, !fingerprint.isEmpty else { return }
-        if qaicFingerprint != fingerprint {
+        guard let fingerprint, !fingerprint.isEmpty else { return }
+        if package == Qaic.packageName, qaicFingerprint != fingerprint {
             qaicFingerprint = fingerprint
             qaicIdentifier = Qaic.hex(fingerprint)
             note("✓ 從\(source)學到 BandGPT fingerprint（\(fingerprint.count) bytes）：\(Qaic.hex(fingerprint))")
+        }
+        if package == WeatherSync.packageName, weatherFingerprint != fingerprint {
+            weatherFingerprint = fingerprint
+            note("✓ 從\(source)學到簡明天氣 fingerprint（\(fingerprint.count) bytes）")
+        }
+    }
+
+    /// 簡明天氣 sync: fetch Open-Meteo, launch the band app, "start" →
+    /// wait {"action":"ready"}, then one QAIC message with the whole
+    /// QWeather-shaped JSON (see WeatherSync.swift for the format).
+    func syncWeather(city: String) {
+        guard qaicReady() else { weatherStatus = "未握手"; return }
+        guard !weatherSyncing else { note("簡明天氣同步已在進行中"); return }
+        weatherSyncing = true
+        weatherReady = false
+        weatherStatus = "抓天氣中…"
+        note("簡明天氣：抓「\(city)」天氣（Open-Meteo）")
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.weatherSyncing = false }
+            do {
+                let result = try await WeatherSync.fetchPayload(city: city)
+                self.note("✓ 天氣抓到：\(result.summary)")
+                guard self.stage == .authenticated else {
+                    self.weatherStatus = "已斷開，沒送出"
+                    return
+                }
+                self.weatherStatus = "啟動簡明天氣中…"
+                self.note("→ QAIC 20/4 launch 簡明天氣")
+                self.sendCommand(Qaic.launchCommand(package: WeatherSync.packageName,
+                                                    fingerprint: self.weatherFingerprint),
+                                 encrypted: true)
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                self.note("→ QAIC 20/7 companion 在線（簡明天氣）")
+                self.sendCommand(Qaic.statusCommand(package: WeatherSync.packageName,
+                                                    fingerprint: self.weatherFingerprint,
+                                                    online: true),
+                                 encrypted: true)
+                // Official advanced-sync handshake: "start" up to 5 tries,
+                // wait for {"action":"ready"}; no ready → send anyway
+                // (app already open / non-advanced path).
+                for attempt in 1...5 {
+                    if self.weatherReady { break }
+                    self.note("→ 簡明天氣握手 start（第 \(attempt)/5 次）")
+                    self.sendCommand(Qaic.messageCommand(package: WeatherSync.packageName,
+                                                         fingerprint: self.weatherFingerprint,
+                                                         json: "start"),
+                                     encrypted: true)
+                    for _ in 0..<10 where !self.weatherReady {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                }
+                self.note(self.weatherReady ? "✓ 簡明天氣回 ready" : "簡明天氣沒回 ready，直接送（app 已開著時官方也是直接送）")
+                self.weatherStatus = "送天氣到手環中…"
+                self.note("→ QAIC 20/8 送簡明天氣 JSON（\(result.json.utf8.count) bytes）")
+                self.sendCommand(Qaic.messageCommand(package: WeatherSync.packageName,
+                                                     fingerprint: self.weatherFingerprint,
+                                                     json: result.json),
+                                 encrypted: true)
+                self.weatherStatus = "✓ 已送出，看手環簡明天氣"
+                self.note("✓ 簡明天氣已送出：\(result.summary)。手環沒變的話，把 log 貼回來。")
+            } catch {
+                self.weatherStatus = "失敗：\(error.localizedDescription)"
+                self.note("✗ 簡明天氣同步失敗：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -343,6 +413,13 @@ final class BandLink: NSObject, ObservableObject {
                     qaicTimeoutTask?.cancel()
                     qaicStatus = "BandGPT 已啟動，已回 20/7 在線"
                 }
+                if launched.package == WeatherSync.packageName {
+                    note("→ QAIC 20/7 回 companion 在線 status=1（簡明天氣）")
+                    sendCommand(Qaic.statusCommand(package: WeatherSync.packageName,
+                                                   fingerprint: weatherFingerprint,
+                                                   online: true),
+                                encrypted: true)
+                }
             }
         case Qaic.Layout.incomingMessageSubtype, Qaic.Layout.messageSubtype:
             if let message = Qaic.parseMessage(raw) {
@@ -353,9 +430,16 @@ final class BandLink: NSObject, ObservableObject {
                     note("  20/\(subtype) 訊息：package=\(message.package ?? "?") content=\(String(content.prefix(200)))")
                 }
                 learnFingerprint(package: message.package, fingerprint: message.fingerprint, source: "20/\(subtype)")
-                // Only BandGPT is served; other quick apps keep their own
-                // companion and must not reach the HTTPS proxy.
-                if let package = message.package, package != Qaic.packageName {
+                if message.package == WeatherSync.packageName {
+                    if content.contains("\"ready\"") {
+                        weatherReady = true
+                        note("✓ 簡明天氣 ready")
+                    } else {
+                        note("← 簡明天氣訊息：\(String(content.prefix(200)))")
+                    }
+                } else if let package = message.package, package != Qaic.packageName {
+                    // Only BandGPT is served by the HTTPS proxy; other
+                    // quick apps keep their own companion.
                     note("  不是 BandGPT（\(package)），忽略")
                 } else if message.content != nil {
                     handleSfJson(content)
