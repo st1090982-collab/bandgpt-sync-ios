@@ -1,4 +1,4 @@
-# BandGPT Sync（iOS）— Stage 2
+# BandGPT Sync（iOS）— Stage 3
 
 獨立 iOS App，目標是不用 AstroBox：BLE 直連小米手環 10、推設定給
 BandGPT 快應用（`com.mibandapp.bandgpt`）、代打 HTTPS。
@@ -6,21 +6,23 @@ BandGPT 快應用（`com.mibandapp.bandgpt`）、代打 HTTPS。
 **Stage 1 已實機成功**（2026-12-31，Band 10 E30B）：讀 AuthKey →
 BLE 連手環 → FE95 V2 session → nonce/HMAC 握手成功 → 電量 94%。
 
-**Stage 2（目前）QAIC 最小驗證**：握手後依序按「查 app 清單（學
-sha）」→「啟動 BandGPT（20/4）」→「送 SF_HANDSHAKE（20/7+20/8）」，
-成功 = 收到 `SF_HANDSHAKE_ACK`。送訊息前要在手環打開 BandGPT
-（app 沒開訊息遺失，這是已知行為）。type 20 欄位級格式不在公開
-文件裡，但公開欄位彙整（Freeband command map）＋ Gadgetbridge
-PR #7204/#7250 對 Band 10 的觀察已拼出結構：payload field 22；
-20/0 清單（package/fingerprint bytes/version/can_remove/name）；
-basic_info={package, fingerprint bytes}；20/4 launch=22→6；
-20/6 launched=22→5 basic_info（收到要回 20/7 status=1 開通道）；
-20/7=22→8、20/8 手機→手環訊息=22→9、20/9 手環→手機訊息同結構。
-App 依此實作並 dump 每一包 type 20 到診斷 log 供實機核對。
+**Stage 2 已實機成功**（2026-12-31）：手環 SF_PING、手機 SF_PONG，
+QAIC 雙向通了。
+
+**Stage 3（目前）代打 HTTPS**：在 App 填 baseUrl / model / API Key
+（只存手機 Keychain，畫面與 log 只顯示 key 末 4 碼），手環 BandGPT
+問問題送 SF_REQUEST 時手機自動代打 HTTPS、回 SF_RESPONSE（小回覆
+plain body、大回覆 base64 chunks，手環端已支援重組）。App 裡填的
+設定優先於手環送來的；手環還沒存設定時，先在手環打開 BandGPT，
+再按「推 API 設定到手環 BandGPT」（BANDGPT_CONFIG，手動推、不自動
+推，避免手環每次開啟被跳去配對頁）。SF_REQUEST 內含 Authorization，
+其 payload 永不寫入 log 或畫面；回覆 body 會先 scrub 掉 key。
+只服務 `com.mibandapp.bandgpt`，只允許 https、GET/POST。
 
 ## 結構
 
-- `BandGPTSync/BandGPTSyncApp.swift` — SwiftUI 單頁（狀態／電量／診斷 log）
+- `BandGPTSync/BandGPTSyncApp.swift` — SwiftUI 單頁（狀態／電量／API 設定／診斷 log）
+- `BandGPTSync/Band/ApiProxy.swift` — Stage 3：API 設定（Keychain）＋ SF_REQUEST 代打 HTTPS、SF_RESPONSE 組裝、key scrub
 - `BandGPTSync/Band/BandLink.swift` — 自寫最小 BLE 連結（掃描選裝置、
   session、握手、電量、ACK/NACK 重送、逾時）＋ Stage 2 QAIC 流程
 - `BandGPTSync/Band/Qaic.swift` — type 20 編解碼（欄位事實來源見檔頭）
@@ -60,4 +62,4 @@ Actions 跑完下載 artifact `BandGPTSync-unsigned-ipa`。
 
 - AuthKey 只在本機讀取、存 Keychain（device-only，不同步 iCloud），
   UI 只顯示末 4 碼，log 不含鑰匙內容。
-- 不寫死任何 AuthKey／API 金鑰；API 金鑰同步是 Stage 3。
+- 不寫死任何 AuthKey／API 金鑰；API 設定由使用者在 App 填、只存 Keychain，log 不含金鑰內容。

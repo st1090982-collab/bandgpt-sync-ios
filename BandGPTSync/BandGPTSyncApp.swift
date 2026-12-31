@@ -61,6 +61,10 @@ struct ContentView: View {
     @State private var diagLog: [String] = []
     @State private var manualKey = ""
     @State private var qaicIdentifierOverride = ""
+    @State private var apiBaseUrl = ""
+    @State private var apiModel = ""
+    @State private var apiKeyInput = ""
+    @State private var savedApi = ApiConfig(baseUrl: "", model: "", apiKey: "")
 
     private static let vaultBandID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
@@ -73,7 +77,7 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Stage 1+2 驗證") {
+                Section("Stage 1+2+3 驗證") {
                     LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
                     LabeledContent("狀態", value: link.stage.rawValue)
                     if let name = link.bandName { LabeledContent("手環", value: name) }
@@ -167,6 +171,33 @@ struct ContentView: View {
                     Text("握手成功會自動查清單學 fingerprint。送訊息前請在手環打開 BandGPT（app 沒開訊息會遺失）；BandGPT 一打開手環會送 20/6，App 會自動回 20/7 在線。成功 = 收到 SF_HANDSHAKE_ACK。log 會 dump 每一包 type 20，複製 log 貼回來。")
                 }
                 Section {
+                    LabeledContent("代打狀態", value: link.apiStatus)
+                    LabeledContent("已存 API Key", value: savedApi.maskedKey)
+                    TextField("Base URL（https://…/v1）", text: $apiBaseUrl)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                        .keyboardType(.URL)
+                    TextField("Model（例如 gpt-4o-mini）", text: $apiModel)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    SecureField("API Key（留空 = 不換已存的）", text: $apiKeyInput)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    Button("儲存 API 設定（存 Keychain）") { saveApiConfig() }
+                    Button("推 API 設定到手環 BandGPT") {
+                        log("按下推 API 設定到手環")
+                        link.pushApiConfig()
+                    }
+                    .disabled(link.stage != .authenticated)
+                } header: {
+                    Text("Stage 3 API 設定與代打")
+                } footer: {
+                    Text("填好儲存後，手環 BandGPT 問問題時手機會自動代打 HTTPS 並回答案，不用 AstroBox。baseUrl / model / key 只存這支手機的 Keychain，畫面與 log 只顯示 key 末 4 碼。手環還沒存設定時，先在手環打開 BandGPT，再按「推 API 設定到手環」。")
+                }
+                Section {
                     TextField("貼上 AuthKey（32 個十六進位字元）", text: $manualKey)
                         .font(.footnote.monospaced())
                         .textInputAutocapitalization(.never)
@@ -217,6 +248,9 @@ struct ContentView: View {
                 .ignoresSafeArea()
             }
             .onAppear {
+                savedApi = ApiConfigStore.load()
+                if apiBaseUrl.isEmpty { apiBaseUrl = savedApi.baseUrl }
+                if apiModel.isEmpty { apiModel = savedApi.model }
                 let stored = Vault.bandKeys(Self.vaultBandID)
                 if keys.isEmpty, !stored.isEmpty {
                     keys = stored.map { BandKey(hex: $0) }
@@ -224,6 +258,38 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private func saveApiConfig() {
+        let base = apiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = apiModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard base.lowercased().hasPrefix("https://") else {
+            message = "Base URL 要以 https:// 開頭。"
+            log("API 設定未儲存：baseUrl 不是 https://")
+            return
+        }
+        guard !model.isEmpty else {
+            message = "Model 不能空白。"
+            log("API 設定未儲存：model 空白")
+            return
+        }
+        let newKey = apiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !newKey.isEmpty || savedApi.apiKey.count >= 8 else {
+            message = "還沒填 API Key（至少 8 碼）。"
+            log("API 設定未儲存：沒有 key")
+            return
+        }
+        guard newKey.isEmpty || newKey.count >= 8 else {
+            message = "API Key 太短（至少 8 碼），沒有儲存。"
+            log("API 設定未儲存：key 太短")
+            return
+        }
+        savedApi = ApiConfigStore.save(baseUrl: base, model: model, newKey: newKey)
+        apiBaseUrl = savedApi.baseUrl
+        apiModel = savedApi.model
+        apiKeyInput = ""
+        message = "API 設定已存 Keychain（key \(savedApi.maskedKey)）。"
+        log("API 設定已存 Keychain：baseUrl \(savedApi.baseUrl)，model \(savedApi.model)，key \(savedApi.maskedKey)")
     }
 
     private func useManualKey() {

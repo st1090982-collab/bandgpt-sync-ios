@@ -1,11 +1,13 @@
 import CoreBluetooth
 import Foundation
 import Security
+import UIKit
 
-/// Stage 1 link (find band, FE95 V2 session, authenticate, battery) plus
-/// Stage 2 QAIC probe: send one SF JSON to BandGPT over Command type 20
-/// and log everything that comes back (see Qaic.swift for what is known
-/// vs guessed about the field layout).
+/// Stage 1 link (find band, FE95 V2 session, authenticate, battery),
+/// Stage 2 QAIC (SF JSON to BandGPT over Command type 20; see Qaic.swift
+/// for the field layout), and Stage 3: SF_REQUEST is executed over HTTPS
+/// by SfProxy and answered with SF_RESPONSE. SF_REQUEST carries an
+/// Authorization header, so its payload is never logged or shown.
 /// Protocol facts (FE95/005E/005F, session config, nonce/HMAC handshake,
 /// AES-CTR channel payload [0x01, opcode]) follow the Freeband MIT
 /// implementation; this file is written for BandGPTSync.
@@ -42,6 +44,8 @@ final class BandLink: NSObject, ObservableObject {
     @Published var qaicStatus = "尚未測試"
     @Published var qaicIdentifier: String?
     @Published var qaicLastReply: String?
+    /// Stage 3 proxy state, shown in the UI.
+    @Published var apiStatus = "尚未代打"
 
     private static let fe95 = CBUUID(string: "FE95")
     private static let rxUUID = CBUUID(string: "005E") // notify
@@ -67,6 +71,7 @@ final class BandLink: NSObject, ObservableObject {
     private var qaicListWithPayload = false
     private var qaicTimeoutTask: Task<Void, Never>?
     private var qaicAwaitingAck = false
+    private var proxyInFlight: Set<String> = []
 
     override init() {
         super.init()
@@ -212,9 +217,83 @@ final class BandLink: NSObject, ObservableObject {
         }
     }
 
-    private func qaicReply(json: String, why: String) {
-        note("→ QAIC 20/8 回覆（\(why)）：\(json)")
+    /// logText defaults to the JSON itself; anything carrying a key or a
+    /// long body passes a redacted summary instead.
+    private func qaicReply(json: String, why: String, logText: String? = nil) {
+        note("→ QAIC 20/8 回覆（\(why)）：\(logText ?? json)")
         sendCommand(Qaic.messageCommand(fingerprint: qaicFingerprint, json: json), encrypted: true)
+    }
+
+    /// Push the user-filled API settings to BandGPT (BANDGPT_CONFIG).
+    /// Manual only: the band jumps to its pairing page on config, so this
+    /// must never fire automatically on launch. The key is not logged.
+    func pushApiConfig() {
+        guard qaicReady() else { return }
+        let config = ApiConfigStore.load()
+        guard config.isComplete else {
+            note("✗ API 設定還沒填完整（baseUrl 要 https://、model、key 至少 8 碼），先在下方填好儲存")
+            apiStatus = "API 設定未填完整"
+            return
+        }
+        note("→ QAIC 20/7 companion 在線 status=1")
+        sendCommand(Qaic.statusCommand(fingerprint: qaicFingerprint, online: true), encrypted: true)
+        let payload: [String: Any] = [
+            "type": "BANDGPT_CONFIG",
+            "data": ["apiKey": config.apiKey, "baseUrl": config.baseUrl, "model": config.model],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            note("✗ BANDGPT_CONFIG 組裝失敗")
+            return
+        }
+        qaicReply(json: json, why: "推 API 設定",
+                  logText: "BANDGPT_CONFIG（baseUrl \(config.baseUrl)，model \(config.model)，key \(config.maskedKey)）")
+        apiStatus = "已推設定到手環，等手環確認"
+        note("請在手環打開 BandGPT 再推（app 沒開訊息會遺失）；成功手環會回 BANDGPT_CONFIG_ACK")
+    }
+
+    /// Stage 3: execute one SF_REQUEST over HTTPS and answer SF_RESPONSE.
+    private func startProxy(text: String) {
+        let id = SfProxy.requestId(of: text) ?? ""
+        if !id.isEmpty && proxyInFlight.contains(id) {
+            note("← SF_REQUEST id=\(id) 已在代打中，忽略重複")
+            return
+        }
+        if !id.isEmpty { proxyInFlight.insert(id) }
+        let config = ApiConfigStore.load()
+        qaicStatus = "代打 HTTPS 中"
+        apiStatus = config.isComplete
+            ? "代打中（\(config.model)，key \(config.maskedKey)）"
+            : "代打中（App 未填 API 設定，用手環送來的）"
+        note("← \(SfProxy.summary(of: text))，開始代打")
+        // Keep the process alive long enough to finish the HTTPS call
+        // even if the user switches away from the app.
+        var backgroundTask = UIBackgroundTaskIdentifier.invalid
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "BandGPTSyncProxy") {
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
+        }
+        Task { [weak self] in
+            let outcome = await SfProxy.execute(text: text, config: config)
+            guard let self else { return }
+            for line in outcome.logs { self.note(line) }
+            for (index, message) in outcome.messages.enumerated() {
+                if index > 0 {
+                    try? await Task.sleep(nanoseconds: 30_000_000)
+                }
+                self.qaicReply(json: message, why: "SF_RESPONSE",
+                               logText: "SF_RESPONSE（\(message.utf8.count) bytes）")
+            }
+            if !id.isEmpty { self.proxyInFlight.remove(id) }
+            self.qaicStatus = outcome.ok ? "✓ 代打完成，已回 SF_RESPONSE" : "代打結束：\(outcome.summary)"
+            self.apiStatus = "上次代打：\(outcome.summary)"
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
+        }
     }
 
     private func learnFingerprint(package: String?, fingerprint: Data?, source: String) {
@@ -229,7 +308,12 @@ final class BandLink: NSObject, ObservableObject {
     /// Every type-20 packet: dump the field tree, parse per subtype, learn
     /// the fingerprint, auto-answer 20/6 with 20/7 online, act on SF JSON.
     private func handleQaic(subtype: UInt64, raw: Data) {
-        note("← QAIC 20/\(subtype) dump：\(Qaic.dump(raw))")
+        // SF_REQUEST embeds an Authorization header: never dump it.
+        if raw.range(of: Data("SF_REQUEST".utf8)) != nil {
+            note("← QAIC 20/\(subtype)（SF_REQUEST，內容含金鑰不 dump）")
+        } else {
+            note("← QAIC 20/\(subtype) dump：\(Qaic.dump(raw))")
+        }
         if let status = Qaic.responseStatus(raw) {
             note("  回應 status(field100)=\(status)\(status == 0 ? "（成功）" : "")")
         }
@@ -262,28 +346,38 @@ final class BandLink: NSObject, ObservableObject {
             }
         case Qaic.Layout.incomingMessageSubtype, Qaic.Layout.messageSubtype:
             if let message = Qaic.parseMessage(raw) {
-                note("  20/\(subtype) 訊息：package=\(message.package ?? "?") content=\(message.content ?? "（無法解 UTF-8）")")
+                let content = message.content ?? ""
+                if content.contains("SF_REQUEST") {
+                    note("  20/\(subtype) 訊息：package=\(message.package ?? "?") \(SfProxy.summary(of: content))")
+                } else {
+                    note("  20/\(subtype) 訊息：package=\(message.package ?? "?") content=\(String(content.prefix(200)))")
+                }
                 learnFingerprint(package: message.package, fingerprint: message.fingerprint, source: "20/\(subtype)")
-                if let content = message.content {
+                // Only BandGPT is served; other quick apps keep their own
+                // companion and must not reach the HTTPS proxy.
+                if let package = message.package, package != Qaic.packageName {
+                    note("  不是 BandGPT（\(package)），忽略")
+                } else if message.content != nil {
                     handleSfJson(content)
                 }
             } else {
                 note("  20/\(subtype) 訊息解析失敗（看 dump）")
-                for entry in Qaic.strings(in: raw) {
-                    note("  字串[\(entry.path)] \(entry.text)")
+                for entry in Qaic.strings(in: raw) where !entry.text.contains("SF_REQUEST") {
+                    note("  字串[\(entry.path)] \(String(entry.text.prefix(200)))")
                     handleSfJson(entry.text)
                 }
             }
         default:
-            for entry in Qaic.strings(in: raw) {
-                note("  字串[\(entry.path)] \(entry.text)")
+            for entry in Qaic.strings(in: raw) where !entry.text.contains("SF_REQUEST") {
+                note("  字串[\(entry.path)] \(String(entry.text.prefix(200)))")
             }
         }
     }
 
     private func handleSfJson(_ text: String) {
         guard let sf = Qaic.sfType(in: text) else { return }
-        qaicLastReply = text
+        // Never surface an SF_REQUEST payload: it carries the API key.
+        qaicLastReply = sf == "SF_REQUEST" ? SfProxy.summary(of: text) : String(text.prefix(200))
         switch sf {
         case "SF_HANDSHAKE_ACK":
             qaicTimeoutTask?.cancel()
@@ -299,8 +393,12 @@ final class BandLink: NSObject, ObservableObject {
             note("← SF_PING，回 SF_PONG")
             qaicReply(json: "{\"type\":\"SF_PONG\",\"status\":\"OK\",\"data\":{}}", why: "回 SF_PING")
         case "SF_REQUEST":
-            qaicStatus = "收到 SF_REQUEST（Stage 3 代打 HTTPS）"
-            note("← 收到 SF_REQUEST，這是 Stage 3 代打 HTTPS 的入口，本版只記錄不回覆")
+            startProxy(text: text)
+        case "BANDGPT_CONFIG_ACK":
+            let ok = text.contains("\"OK\"")
+            qaicStatus = ok ? "✓ 手環已存 API 設定" : "手環拒絕 API 設定（看 log）"
+            apiStatus = ok ? "設定已同步到手環" : "設定同步失敗"
+            note(ok ? "✓ 收到 BANDGPT_CONFIG_ACK OK，手環已存設定" : "✗ 收到 BANDGPT_CONFIG_ACK ERROR：\(String(text.prefix(200)))")
         default:
             note("← 收到 \(sf)")
         }
@@ -488,7 +586,7 @@ final class BandLink: NSObject, ObservableObject {
             stage = .authenticated
             timeoutTask?.cancel()
             note("✓ 握手成功，讀電量")
-            note("Stage 2：自動查 app 清單學 BandGPT fingerprint；之後在手環打開 BandGPT，再按「送 SF_HANDSHAKE」")
+            note("自動查 app 清單學 BandGPT fingerprint；之後在手環打開 BandGPT 問問題，SF_REQUEST 會自動代打")
             sendCommand(MiAuth.batteryCommand(), encrypted: true)
             qaicListApps()
 
