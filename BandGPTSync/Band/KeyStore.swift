@@ -31,40 +31,78 @@ enum KeyLoader {
 
         var errorDescription: String? {
             switch self {
-            case .noManifest: return String(localized: "No VirtualDevice_registerList/manifest.sqlite in the chosen folder.")
-            case .unreadable(let why): return String(localized: "Couldn't read manifest.sqlite: \(why)")
-            case .noKeys(let diagnostics): return String(localized: "No encryptKey found. Details: \(diagnostics)")
+            case .noManifest: return "選的資料夾裡找不到 VirtualDevice_registerList/manifest.sqlite。請選「小米運動健康」資料夾本身（進去後按右上角「打開」），或改用手動貼上 AuthKey。"
+            case .unreadable(let why): return "讀不了 manifest.sqlite：\(why)"
+            case .noKeys(let diagnostics): return "manifest 裡找不到 encryptKey。細節：\(diagnostics)"
             }
         }
     }
 
     /// Accepts the Mi Fitness folder (or any folder above the manifest, or the manifest itself)
     /// and returns every device key found in the registerList_* entries.
-    static func load(from url: URL) throws -> [BandKey] {
+    ///
+    /// Bounded breadth-first search (depth ≤ 6) instead of a full recursive
+    /// enumeration: the Mi Fitness folder contains large caches, and walking
+    /// all of it synchronously on the main thread froze the UI and looked
+    /// like "tapping Open does nothing". Every step is reported via `log`
+    /// (never key material) so failures are visible in the app.
+    static func load(from url: URL, log: @escaping (String) -> Void = { _ in }) throws -> [BandKey] {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        log("security-scoped 存取：\(scoped ? "成功" : "不需要或失敗")")
+
+        var isDirectory: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+        log("路徑存在：\(exists)，是資料夾：\(isDirectory.boolValue)")
+        guard exists else { throw Failure.unreadable("選的路徑不存在或沒有存取權") }
 
         var manifests: [URL] = []
-        var isDirectory: ObjCBool = false
-        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
-        if isDirectory.boolValue {
-            let walker = FileManager.default.enumerator(at: url, includingPropertiesForKeys: nil)
-            while let file = walker?.nextObject() as? URL {
-                if file.lastPathComponent == "manifest.sqlite",
-                   file.deletingLastPathComponent().lastPathComponent == "VirtualDevice_registerList" {
-                    manifests.append(file)
+        if !isDirectory.boolValue {
+            if url.lastPathComponent == "manifest.sqlite" { manifests = [url] }
+        } else {
+            var queue: [(URL, Int)] = [(url, 0)]
+            var visited = 0
+            var errorsLogged = 0
+            while !queue.isEmpty {
+                let (dir, depth) = queue.removeFirst()
+                visited += 1
+                if dir.lastPathComponent == "VirtualDevice_registerList" {
+                    let manifest = dir.appendingPathComponent("manifest.sqlite")
+                    if FileManager.default.fileExists(atPath: manifest.path) {
+                        manifests.append(manifest)
+                        log("找到 manifest（深度 \(depth)）：…/\(dir.deletingLastPathComponent().lastPathComponent)/VirtualDevice_registerList/manifest.sqlite")
+                    }
                 }
+                guard depth < 6 else { continue }
+                do {
+                    let children = try FileManager.default.contentsOfDirectory(
+                        at: dir,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                        options: [.skipsHiddenFiles])
+                    for child in children {
+                        let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                        if values?.isDirectory == true, values?.isSymbolicLink != true {
+                            queue.append((child, depth + 1))
+                        }
+                    }
+                } catch {
+                    if errorsLogged < 3 {
+                        errorsLogged += 1
+                        log("讀不了子資料夾 \(dir.lastPathComponent)：\(error.localizedDescription)")
+                    }
+                }
+                if visited % 200 == 0 { log("搜尋中…已看 \(visited) 個資料夾") }
             }
-        } else if url.lastPathComponent == "manifest.sqlite" {
-            manifests = [url]
+            log("搜尋完成：看過 \(visited) 個資料夾，找到 \(manifests.count) 個 manifest")
         }
         guard !manifests.isEmpty else { throw Failure.noManifest }
 
         var keys: [BandKey] = []
         var diagnostics: [String] = []
-        for manifest in manifests {
+        for manifest in manifests.sorted(by: { $0.path < $1.path }) {
             let (found, notes) = try readManifest(manifest)
             diagnostics.append(notes)
+            log("manifest 解析：\(notes)")
             for key in found where !keys.contains(key) {
                 keys.append(key)
             }
@@ -72,6 +110,7 @@ enum KeyLoader {
         guard !keys.isEmpty else {
             throw Failure.noKeys("\(manifests.count) manifest; " + diagnostics.joined(separator: " | "))
         }
+        log("共讀到 \(keys.count) 把鑰匙")
         return keys
     }
 

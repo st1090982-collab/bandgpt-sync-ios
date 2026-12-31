@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- BandGPT icon redrawn as vector from the existing 192px BandGPT icon
+       (green rounded square, white speech bubble, three dots) so it can be
+       pushed as text and rendered crisply at 1024 by the asset catalog. -->
+  <rect width="1024" height="1024" fill="#10a37f"/>
+  <path fill="#ffffff" d="M512 232c198 0 344 118 344 282 0 164-146 282-344 282-34 0-68-4-100-12L196 916l44-196c-46-52-72-122-72-206 0-164 146-282 344-282z"/>
+  <circle cx="356" cy="514" r="52" fill="#10a37f"/>
+  <circle cx="512" cy="514" r="52" fill="#10a37f"/>
+  <circle cx="668" cy="514" r="52" fill="#10a37f"/>
+</svg>

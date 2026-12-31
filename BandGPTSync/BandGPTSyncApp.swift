@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @main
@@ -8,11 +9,65 @@ struct BandGPTSyncApp: App {
     }
 }
 
+/// UIKit document picker instead of SwiftUI's fileImporter: on iOS 17 the
+/// fileImporter completion could silently never fire when attached inside a
+/// List, which looked like "tapping Open does nothing" and produced no log.
+/// The delegate always reports pick / cancel, and we log both.
+struct FolderPicker: UIViewControllerRepresentable {
+    var onPick: (URL) -> Void
+    var onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick, onCancel: onCancel) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = context.coordinator
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = false
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+        let onCancel: () -> Void
+
+        init(onPick: @escaping (URL) -> Void, onCancel: @escaping () -> Void) {
+            self.onPick = onPick
+            self.onCancel = onCancel
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let url = urls.first {
+                onPick(url)
+            } else {
+                onCancel()
+            }
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancel()
+        }
+    }
+}
+
 struct ContentView: View {
     @StateObject private var link = BandLink()
     @State private var keys: [BandKey] = []
     @State private var pickingFolder = false
+    @State private var loadingKeys = false
     @State private var message: String?
+    @State private var diagLog: [String] = []
+    @State private var manualKey = ""
+
+    private static let vaultBandID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+
+    private func log(_ text: String) {
+        let stamp = DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)
+        diagLog.append("[\(stamp)] \(text)")
+        if diagLog.count > 200 { diagLog.removeFirst(diagLog.count - 200) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -29,45 +84,121 @@ struct ContentView: View {
                     }
                 }
                 Section {
-                    Button("選 Mi Fitness 資料夾讀 AuthKey") { pickingFolder = true }
+                    Button(loadingKeys ? "讀取中…" : "選 Mi Fitness 資料夾讀 AuthKey") {
+                        log("按下選資料夾，開啟檔案選擇器")
+                        pickingFolder = true
+                    }
+                    .disabled(loadingKeys)
                     Button("連線＋握手＋讀電量") {
+                        log("按下連線（\(keys.count) 把候選鑰匙）")
                         link.connect(candidateKeys: keys.map(\.data))
                     }
                     .disabled(keys.isEmpty)
                     Button("斷開", role: .destructive) { link.disconnect() }
                 } footer: {
-                    Text("先關 Mi Fitness 背景重新整理，不要解除配對、不要重置手環。AuthKey 只存這支手機的 Keychain，不上傳。")
+                    Text("選資料夾時，進到「小米運動健康」資料夾後按右上角「打開」即可，不用再點進子資料夾。先關 Mi Fitness 背景重新整理，不要解除配對、不要重置手環。AuthKey 只存這支手機的 Keychain，不上傳。")
+                }
+                Section {
+                    TextField("貼上 AuthKey（32 個十六進位字元）", text: $manualKey)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    Button("使用貼上的 AuthKey") { useManualKey() }
+                        .disabled(manualKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text("手動貼上 AuthKey")
+                } footer: {
+                    Text("選不到資料夾時用這個。貼上後只存 Keychain、畫面只顯示末 4 碼，log 不會記錄完整值。")
                 }
                 if let message {
                     Section("訊息") { Text(message).font(.footnote) }
                 }
                 Section("診斷 log") {
+                    if diagLog.isEmpty && link.log.isEmpty {
+                        Text("尚無 log。按上方任一按鈕後，這裡會顯示每一步與錯誤。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(diagLog.enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.footnote.monospaced())
+                    }
                     ForEach(Array(link.log.enumerated()), id: \.offset) { _, line in
                         Text(line).font(.footnote.monospaced())
+                    }
+                    if !diagLog.isEmpty || !link.log.isEmpty {
+                        Button("複製診斷 log") {
+                            UIPasteboard.general.string = (diagLog + link.log).joined(separator: "\n")
+                            log("已複製診斷 log（不含完整 AuthKey）")
+                        }
                     }
                 }
             }
             .navigationTitle("BandGPT Sync")
-            .fileImporter(isPresented: $pickingFolder, allowedContentTypes: [.folder]) { result in
-                switch result {
-                case .success(let url):
-                    do {
-                        keys = try KeyLoader.load(from: url)
-                        Vault.setBandKeys(keys.map(\.hex), for: UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
-                        message = "讀到 \(keys.count) 把鑰匙，已存 Keychain。"
-                    } catch {
-                        message = error.localizedDescription
+            .sheet(isPresented: $pickingFolder) {
+                FolderPicker(
+                    onPick: { url in
+                        pickingFolder = false
+                        log("已選資料夾：\(url.lastPathComponent)")
+                        loadKeys(from: url)
+                    },
+                    onCancel: {
+                        pickingFolder = false
+                        log("取消選資料夾（沒有選到任何資料夾）")
                     }
-                case .failure(let error):
-                    message = error.localizedDescription
-                }
+                )
+                .ignoresSafeArea()
             }
             .onAppear {
-                let stored = Vault.bandKeys(UUID(uuidString: "00000000-0000-0000-0000-000000000001")!)
+                let stored = Vault.bandKeys(Self.vaultBandID)
                 if keys.isEmpty, !stored.isEmpty {
                     keys = stored.map { BandKey(hex: $0) }
+                    log("從 Keychain 載入 \(stored.count) 把已存鑰匙")
                 }
             }
+        }
+    }
+
+    private func useManualKey() {
+        let cleaned = manualKey
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
+        let hex = cleaned.hasPrefix("0x") ? String(cleaned.dropFirst(2)) : cleaned
+        guard hex.count == 32, hex.allSatisfy(\.isHexDigit) else {
+            message = "AuthKey 格式不對：需要 32 個十六進位字元（0-9、a-f），目前 \(hex.count) 個字元。"
+            log("手動 AuthKey 格式錯誤（長度 \(hex.count)），未儲存")
+            return
+        }
+        let key = BandKey(name: "手動貼上", mac: nil, hex: hex)
+        keys = [key]
+        Vault.setBandKeys([hex], for: Self.vaultBandID)
+        manualKey = ""
+        message = "已儲存貼上的 AuthKey（\(key.masked)）。"
+        log("手動 AuthKey 已存 Keychain：\(key.masked)")
+    }
+
+    private func loadKeys(from url: URL) {
+        loadingKeys = true
+        message = "讀取中…"
+        log("開始讀取（背景執行，不卡畫面）")
+        Task {
+            do {
+                let found = try await Task.detached(priority: .userInitiated) {
+                    try KeyLoader.load(from: url) { note in
+                        Task { @MainActor in log(note) }
+                    }
+                }.value
+                keys = found
+                Vault.setBandKeys(found.map(\.hex), for: Self.vaultBandID)
+                message = "讀到 \(found.count) 把鑰匙，已存 Keychain。"
+                log("成功：讀到 \(found.count) 把鑰匙，已存 Keychain")
+            } catch {
+                let nsError = error as NSError
+                message = "讀取失敗：\(error.localizedDescription)"
+                log("失敗：\(error.localizedDescription)（\(nsError.domain) \(nsError.code)）")
+            }
+            loadingKeys = false
         }
     }
 }
