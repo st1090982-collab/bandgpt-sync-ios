@@ -19,7 +19,7 @@ plain body、大回覆 base64 chunks，手環端已支援重組）。App 裡填�
 其 payload 永不寫入 log 或畫面；回覆 body 會先 scrub 掉 key。
 只服務 `com.mibandapp.bandgpt`，只允許 https、GET/POST。
 
-**簡明天氣同步（0.4.0）**：同一支 App 加了簡明天氣
+**簡明天氣同步（0.4.1）**：同一支 App 加了簡明天氣
 （`com.application.zaona.weather`，作者 zaona）同步，不用 AstroBox、
 不用夸克手機端。協定讀自作者公開原始碼（zaona/simple-weather 手環端 +
 zaona/simple-weather-astrobox-v2-plugin 同步器，皆 Apache-2.0，只取
@@ -27,8 +27,9 @@ wire format、未複製程式碼）：QAIC 20/4 啟動 → 送純文字 `start` 
 手環回 `{"action":"ready"}` → 一則 QAIC 訊息送整包和風形狀 JSON
 （`{code,locationId,updateTime,location,daily[],hourly[],alerts[]}`）。
 官方同步器的 JSON 來自作者伺服器（host/key 編譯時注入、未公開），
-這裡改用 Open-Meteo（免費免鑰匙）自己組同形狀：城市搜尋 + 7 天 daily
-+ 72 小時 hourly，WMO 天氣碼對映和風 icon/text。`locationId` 用
+這裡改用 Open-Meteo（免費免鑰匙）自己組同形狀：城市用選單（台灣
+主要城市）或目前位置定位、不用打字，天數可選 3 / 5 / 7 天 daily
++ 最多 72 小時 hourly（選擇會記住），WMO 天氣碼對映和風 icon/text。`locationId` 用
 `lat,lon`，手環自己的後端自動更新解不了這個 id，要更新就再按一次同步。
 手環 10 在簡明天氣的高級功能黑名單（hourly/alerts 自動更新關閉），
 stored hourly 仍會顯示。尚未實機驗證。

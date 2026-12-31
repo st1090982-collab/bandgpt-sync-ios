@@ -317,18 +317,18 @@ final class BandLink: NSObject, ObservableObject {
     /// 簡明天氣 sync: fetch Open-Meteo, launch the band app, "start" →
     /// wait {"action":"ready"}, then one QAIC message with the whole
     /// QWeather-shaped JSON (see WeatherSync.swift for the format).
-    func syncWeather(city: String) {
+    func syncWeather(place: WeatherSync.Place, days: Int) {
         guard qaicReady() else { weatherStatus = "未握手"; return }
         guard !weatherSyncing else { note("簡明天氣同步已在進行中"); return }
         weatherSyncing = true
         weatherReady = false
         weatherStatus = "抓天氣中…"
-        note("簡明天氣：抓「\(city)」天氣（Open-Meteo）")
+        note("簡明天氣：抓「\(place.name)」\(days) 天天氣（Open-Meteo）")
         Task { [weak self] in
             guard let self else { return }
             defer { self.weatherSyncing = false }
             do {
-                let result = try await WeatherSync.fetchPayload(city: city)
+                let result = try await WeatherSync.fetchPayload(place: place, days: days)
                 self.note("✓ 天氣抓到：\(result.summary)")
                 guard self.stage == .authenticated else {
                     self.weatherStatus = "已斷開，沒送出"

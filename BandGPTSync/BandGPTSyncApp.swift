@@ -1,3 +1,4 @@
+import CoreLocation
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -65,7 +66,20 @@ struct ContentView: View {
     @State private var apiModel = ""
     @State private var apiKeyInput = ""
     @State private var savedApi = ApiConfig(baseUrl: "", model: "", apiKey: "")
-    @State private var weatherCity = UserDefaults.standard.string(forKey: "weatherCity") ?? "台北"
+    @StateObject private var weatherLocation = WeatherLocationProvider()
+    @State private var weatherPlaceID = UserDefaults.standard.string(forKey: "weatherPlaceID") ?? "taipei"
+    @State private var weatherDays: Int = {
+        let stored = UserDefaults.standard.integer(forKey: "weatherDays")
+        return WeatherSync.dayOptions.contains(stored) ? stored : 7
+    }()
+
+    /// The place sync will use: current location when picked (once a fix
+    /// exists), otherwise the picked preset city. No typing anywhere.
+    private var weatherPlace: WeatherSync.Place? {
+        if weatherPlaceID == "current" { return weatherLocation.place }
+        return WeatherSync.Place.presets.first { $0.id == weatherPlaceID }
+            ?? WeatherSync.Place.presets.first
+    }
 
     private static let vaultBandID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
@@ -200,20 +214,42 @@ struct ContentView: View {
                 }
                 Section {
                     LabeledContent("同步狀態", value: link.weatherStatus)
-                    TextField("城市（例如 台北 / Taipei）", text: $weatherCity)
-                        .autocorrectionDisabled(true)
-                    Button("同步天氣到手環簡明天氣") {
-                        let city = weatherCity.trimmingCharacters(in: .whitespacesAndNewlines)
-                        UserDefaults.standard.set(city, forKey: "weatherCity")
-                        log("按下同步簡明天氣：\(city)")
-                        link.syncWeather(city: city)
+                    Picker("城市", selection: $weatherPlaceID) {
+                        Text("目前位置（定位）").tag("current")
+                        ForEach(WeatherSync.Place.presets) { place in
+                            Text(place.name).tag(place.id)
+                        }
                     }
-                    .disabled(link.stage != .authenticated
-                              || weatherCity.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .onChange(of: weatherPlaceID) { _, newValue in
+                        UserDefaults.standard.set(newValue, forKey: "weatherPlaceID")
+                        if newValue == "current" { weatherLocation.request() }
+                    }
+                    Button("用目前位置") {
+                        weatherPlaceID = "current"
+                        UserDefaults.standard.set("current", forKey: "weatherPlaceID")
+                        log("按下用目前位置抓天氣")
+                        weatherLocation.request()
+                    }
+                    LabeledContent("定位", value: weatherLocation.status)
+                    Picker("天數", selection: $weatherDays) {
+                        ForEach(WeatherSync.dayOptions, id: \.self) { days in
+                            Text("\(days) 天").tag(days)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .onChange(of: weatherDays) { _, newValue in
+                        UserDefaults.standard.set(newValue, forKey: "weatherDays")
+                    }
+                    Button("同步天氣到手環簡明天氣") {
+                        guard let place = weatherPlace else { return }
+                        log("按下同步簡明天氣：\(place.name)，\(weatherDays) 天")
+                        link.syncWeather(place: place, days: weatherDays)
+                    }
+                    .disabled(link.stage != .authenticated || weatherPlace == nil)
                 } header: {
                     Text("簡明天氣同步")
                 } footer: {
-                    Text("不用 AstroBox、不用夸克的手機端：手機抓 Open-Meteo 天氣（免費免鑰匙），直接推給手環上的簡明天氣。先連手環到握手成功，再按同步；手環會自動跳出簡明天氣並更新。")
+                    Text("不用打字：城市用選單或目前位置，天數選 3 / 5 / 7 天。手機抓 Open-Meteo 天氣（免費免鑰匙），直接推給手環上的簡明天氣。先連手環到握手成功，再按同步；手環會自動跳出簡明天氣並更新。選「目前位置」第一次會問定位權限，只用來抓當地天氣。")
                 }
                 Section {
                     TextField("貼上 AuthKey（32 個十六進位字元）", text: $manualKey)
@@ -352,5 +388,87 @@ struct ContentView: View {
             }
             loadingKeys = false
         }
+    }
+}
+
+/// One-shot current-location provider for weather sync: asks permission,
+/// takes one fix, reverse-geocodes a display name (zh_TW), remembers the
+/// last fix so re-syncs work without re-locating. Coordinates stay on
+/// this phone; only the weather payload goes to the band.
+final class WeatherLocationProvider: NSObject, ObservableObject, CLLocationManagerDelegate {
+    @Published var place: WeatherSync.Place?
+    @Published var status = "尚未定位"
+
+    private let manager = CLLocationManager()
+
+    override init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyKilometer
+        let defaults = UserDefaults.standard
+        if defaults.object(forKey: "weatherLat") != nil {
+            place = WeatherSync.Place(
+                id: "current",
+                name: defaults.string(forKey: "weatherPlaceName") ?? "目前位置",
+                latitude: defaults.double(forKey: "weatherLat"),
+                longitude: defaults.double(forKey: "weatherLon"),
+                timezone: TimeZone.current.identifier)
+            status = "上次位置：\(place?.name ?? "目前位置")"
+        }
+    }
+
+    func request() {
+        switch manager.authorizationStatus {
+        case .notDetermined:
+            status = "等定位權限…"
+            manager.requestWhenInUseAuthorization()
+        case .authorizedWhenInUse, .authorizedAlways:
+            status = "定位中…"
+            manager.requestLocation()
+        case .denied, .restricted:
+            status = "定位被拒，請到設定開啟，或改選城市"
+        @unknown default:
+            status = "定位狀態未知，改選城市也可以"
+        }
+    }
+
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if manager.authorizationStatus == .authorizedWhenInUse
+            || manager.authorizationStatus == .authorizedAlways {
+            status = "定位中…"
+            manager.requestLocation()
+        } else if manager.authorizationStatus == .denied
+            || manager.authorizationStatus == .restricted {
+            status = "定位被拒，請到設定開啟，或改選城市"
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard let location = locations.last else { return }
+        let lat = location.coordinate.latitude
+        let lon = location.coordinate.longitude
+        CLGeocoder().reverseGeocodeLocation(
+            location, preferredLocale: Locale(identifier: "zh_TW")) { [weak self] placemarks, _ in
+            let name = placemarks?.first?.locality
+                ?? placemarks?.first?.administrativeArea
+                ?? "目前位置"
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.place = WeatherSync.Place(
+                    id: "current", name: name, latitude: lat, longitude: lon,
+                    timezone: TimeZone.current.identifier)
+                self.status = "目前位置：\(name)"
+                let defaults = UserDefaults.standard
+                defaults.set(lat, forKey: "weatherLat")
+                defaults.set(lon, forKey: "weatherLon")
+                defaults.set(name, forKey: "weatherPlaceName")
+            }
+        }
+    }
+
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        status = place == nil
+            ? "定位失敗，改選城市也可以"
+            : "定位失敗，先用上次位置：\(place?.name ?? "目前位置")"
     }
 }

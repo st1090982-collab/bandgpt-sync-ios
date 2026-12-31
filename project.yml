@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.0"
-    CURRENT_PROJECT_VERSION: "6"
+    MARKETING_VERSION: "0.4.1"
+    CURRENT_PROJECT_VERSION: "7"
 targets:
   BandGPTSync:
     type: application
@@ -23,6 +23,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSBluetoothAlwaysUsageDescription: BandGPT Sync 用藍牙直接連你的小米手環，推設定並代打 HTTPS。
+        NSLocationWhenInUseUsageDescription: BandGPT Sync 用目前位置抓當地天氣，同步到手環簡明天氣。不用打字選城市。
         ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}
         UIApplicationSceneManifest:

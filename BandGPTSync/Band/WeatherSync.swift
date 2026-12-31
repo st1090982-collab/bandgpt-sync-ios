@@ -28,6 +28,34 @@ import Foundation
 enum WeatherSync {
     static let packageName = "com.application.zaona.weather"
 
+    /// A place the user can pick without typing. Presets cover Taiwan;
+    /// "current" is filled in from CoreLocation by the UI layer.
+    struct Place: Identifiable, Equatable {
+        var id: String
+        var name: String
+        var latitude: Double
+        var longitude: Double
+        var timezone: String
+
+        static let presets: [Place] = [
+            Place(id: "taipei", name: "台北", latitude: 25.033, longitude: 121.565, timezone: "Asia/Taipei"),
+            Place(id: "newtaipei", name: "新北", latitude: 25.017, longitude: 121.462, timezone: "Asia/Taipei"),
+            Place(id: "taoyuan", name: "桃園", latitude: 24.993, longitude: 121.301, timezone: "Asia/Taipei"),
+            Place(id: "hsinchu", name: "新竹", latitude: 24.803, longitude: 120.968, timezone: "Asia/Taipei"),
+            Place(id: "taichung", name: "台中", latitude: 24.137, longitude: 120.687, timezone: "Asia/Taipei"),
+            Place(id: "chiayi", name: "嘉義", latitude: 23.480, longitude: 120.449, timezone: "Asia/Taipei"),
+            Place(id: "tainan", name: "台南", latitude: 22.999, longitude: 120.227, timezone: "Asia/Taipei"),
+            Place(id: "kaohsiung", name: "高雄", latitude: 22.620, longitude: 120.312, timezone: "Asia/Taipei"),
+            Place(id: "keelung", name: "基隆", latitude: 25.128, longitude: 121.742, timezone: "Asia/Taipei"),
+            Place(id: "yilan", name: "宜蘭", latitude: 24.702, longitude: 121.738, timezone: "Asia/Taipei"),
+            Place(id: "hualien", name: "花蓮", latitude: 23.987, longitude: 121.601, timezone: "Asia/Taipei"),
+            Place(id: "taitung", name: "台東", latitude: 22.755, longitude: 121.144, timezone: "Asia/Taipei"),
+        ]
+    }
+
+    /// Forecast lengths offered in the UI.
+    static let dayOptions = [3, 5, 7]
+
     struct Result {
         var json: String
         var summary: String
@@ -46,25 +74,14 @@ enum WeatherSync {
         }
     }
 
-    /// Geocode the city, fetch 7d daily + 72h hourly, build the payload.
-    static func fetchPayload(city: String) async throws -> Result {
-        let query = city.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { throw WeatherError.cityNotFound(city) }
-
-        var geo = URLComponents(string: "https://geocoding-api.open-meteo.com/v1/search")!
-        geo.queryItems = [
-            URLQueryItem(name: "name", value: query),
-            URLQueryItem(name: "count", value: "5"),
-            URLQueryItem(name: "language", value: "zh"),
-            URLQueryItem(name: "format", value: "json"),
-        ]
-        let geoJson = try await getJson(geo.url!)
-        guard let places = geoJson["results"] as? [[String: Any]], let place = places.first,
-              let lat = number(place["latitude"]), let lon = number(place["longitude"]) else {
-            throw WeatherError.cityNotFound(query)
-        }
-        let placeName = (place["name"] as? String) ?? query
-        let timezone = (place["timezone"] as? String) ?? "auto"
+    /// Fetch `days` of daily (3/5/7) + hourly for a picked / located
+    /// place — no typing, no geocoding round-trip.
+    static func fetchPayload(place: Place, days: Int) async throws -> Result {
+        let days = dayOptions.contains(days) ? days : 7
+        let lat = place.latitude
+        let lon = place.longitude
+        let placeName = place.name
+        let timezone = place.timezone
 
         var fc = URLComponents(string: "https://api.open-meteo.com/v1/forecast")!
         fc.queryItems = [
@@ -73,7 +90,7 @@ enum WeatherSync {
             URLQueryItem(name: "daily", value: "weather_code,temperature_2m_max,temperature_2m_min,sunrise,sunset,uv_index_max,precipitation_sum,wind_speed_10m_max,wind_direction_10m_dominant"),
             URLQueryItem(name: "hourly", value: "temperature_2m,relative_humidity_2m,precipitation_probability,precipitation,weather_code,wind_speed_10m,wind_direction_10m,is_day"),
             URLQueryItem(name: "timezone", value: timezone),
-            URLQueryItem(name: "forecast_days", value: "7"),
+            URLQueryItem(name: "forecast_days", value: String(days)),
         ]
         let forecast = try await getJson(fc.url!)
         guard let dailyRaw = forecast["daily"] as? [String: Any],
@@ -129,7 +146,8 @@ enum WeatherSync {
             ])
         }
 
-        // Hourly: from the current local hour, 72 entries.
+        // Hourly: from the current local hour, up to 72 entries
+        // (3 days = 72h; longer daily ranges keep the same 72h cap).
         let nowLocal = Date().addingTimeInterval(TimeInterval(utcOffset))
         let formatter = DateFormatter()
         formatter.dateFormat = "yyyy-MM-dd'T'HH"
@@ -145,7 +163,7 @@ enum WeatherSync {
         let hWindDir = doubles(hourlyRaw["wind_direction_10m"])
         let hIsDay = ints(hourlyRaw["is_day"])
         var hourly: [[String: Any]] = []
-        for index in start..<min(start + 72, hourlyTimes.count) {
+        for index in start..<min(start + min(days * 24, 72), hourlyTimes.count) {
             let mapped = mapCode(index < hCode.count ? hCode[index] : 0)
             let isDay = index < hIsDay.count ? hIsDay[index] != 0 : true
             hourly.append([
