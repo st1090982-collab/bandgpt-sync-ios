@@ -60,6 +60,7 @@ struct ContentView: View {
     @State private var message: String?
     @State private var diagLog: [String] = []
     @State private var manualKey = ""
+    @State private var qaicIdentifierOverride = ""
 
     private static let vaultBandID = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 
@@ -72,7 +73,7 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
-                Section("Stage 1 驗證") {
+                Section("Stage 1+2 驗證") {
                     LabeledContent("版本", value: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?")
                     LabeledContent("狀態", value: link.stage.rawValue)
                     if let name = link.bandName { LabeledContent("手環", value: name) }
@@ -134,6 +135,36 @@ struct ContentView: View {
                     } footer: {
                         Text("你的手環是 Band 10，優先選標示「Band 10（建議）」的那台。")
                     }
+                }
+                Section {
+                    LabeledContent("QAIC 狀態", value: link.qaicStatus)
+                    LabeledContent("BandGPT sha", value: link.qaicIdentifier ?? "尚未學到")
+                    if let reply = link.qaicLastReply {
+                        Text("最後回覆：\(reply)").font(.footnote.monospaced())
+                    }
+                    TextField("手動 fingerprint hex（留空自動學）", text: $qaicIdentifierOverride)
+                        .font(.footnote.monospaced())
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled(true)
+                    Button("1. 查 app 清單（學 sha）") {
+                        log("按下查 app 清單")
+                        link.qaicListApps()
+                    }
+                    .disabled(link.stage != .authenticated)
+                    Button("2. 啟動手環上的 BandGPT（20/4）") {
+                        log("按下啟動 BandGPT")
+                        link.qaicLaunch(identifierOverride: qaicIdentifierOverride)
+                    }
+                    .disabled(link.stage != .authenticated)
+                    Button("3. 送 SF_HANDSHAKE 給 BandGPT（20/7+20/8）") {
+                        log("按下送 SF_HANDSHAKE")
+                        link.qaicSendHandshake(identifierOverride: qaicIdentifierOverride)
+                    }
+                    .disabled(link.stage != .authenticated)
+                } header: {
+                    Text("Stage 2 QAIC 驗證")
+                } footer: {
+                    Text("握手成功會自動查清單學 fingerprint。送訊息前請在手環打開 BandGPT（app 沒開訊息會遺失）；BandGPT 一打開手環會送 20/6，App 會自動回 20/7 在線。成功 = 收到 SF_HANDSHAKE_ACK。log 會 dump 每一包 type 20，複製 log 貼回來。")
                 }
                 Section {
                     TextField("貼上 AuthKey（32 個十六進位字元）", text: $manualKey)

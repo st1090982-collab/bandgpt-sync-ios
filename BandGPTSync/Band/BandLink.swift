@@ -2,8 +2,10 @@ import CoreBluetooth
 import Foundation
 import Security
 
-/// Stage 1 minimal link: find the band, open the FE95 V2 session, authenticate
-/// with a candidate AuthKey, read battery. No QAIC yet (Stage 2).
+/// Stage 1 link (find band, FE95 V2 session, authenticate, battery) plus
+/// Stage 2 QAIC probe: send one SF JSON to BandGPT over Command type 20
+/// and log everything that comes back (see Qaic.swift for what is known
+/// vs guessed about the field layout).
 /// Protocol facts (FE95/005E/005F, session config, nonce/HMAC handshake,
 /// AES-CTR channel payload [0x01, opcode]) follow the Freeband MIT
 /// implementation; this file is written for BandGPTSync.
@@ -36,6 +38,10 @@ final class BandLink: NSObject, ObservableObject {
     @Published var bandName: String?
     @Published var candidates: [Candidate] = []
     @Published var log: [String] = []
+    /// Stage 2 QAIC state, shown in the UI.
+    @Published var qaicStatus = "尚未測試"
+    @Published var qaicIdentifier: String?
+    @Published var qaicLastReply: String?
 
     private static let fe95 = CBUUID(string: "FE95")
     private static let rxUUID = CBUUID(string: "005E") // notify
@@ -57,6 +63,10 @@ final class BandLink: NSObject, ObservableObject {
     private var timeoutTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
     private var discovered: [UUID: CBPeripheral] = [:]
+    private var qaicFingerprint: Data?
+    private var qaicListWithPayload = false
+    private var qaicTimeoutTask: Task<Void, Never>?
+    private var qaicAwaitingAck = false
 
     override init() {
         super.init()
@@ -115,11 +125,185 @@ final class BandLink: NSObject, ObservableObject {
     func disconnect() {
         timeoutTask?.cancel()
         scanTask?.cancel()
+        qaicTimeoutTask?.cancel()
         if let peripheral { central.cancelPeripheralConnection(peripheral) }
         central.stopScan()
         stage = .idle
         keys = nil
         note("已斷開")
+    }
+
+    // MARK: - Stage 2 QAIC
+
+    private func qaicReady() -> Bool {
+        guard stage == .authenticated, keys != nil else {
+            note("QAIC：還沒握手成功，先掃描連手環到「握手成功」再測")
+            qaicStatus = "未握手"
+            return false
+        }
+        return true
+    }
+
+    /// Manual override is a hex fingerprint; empty = learned fingerprint
+    /// (or none yet, in which case basic_info carries package only).
+    private func resolveFingerprint(override: String) -> Data? {
+        let manual = override.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !manual.isEmpty {
+            if let data = Qaic.hexData(manual) {
+                note("QAIC fingerprint 用手動填的 hex（\(data.count) bytes）")
+                return data
+            }
+            note("手動 fingerprint 不是 hex，忽略")
+        }
+        if let qaicFingerprint {
+            note("QAIC fingerprint 用學到的（\(qaicFingerprint.count) bytes，hex \(Qaic.hex(qaicFingerprint)))")
+            return qaicFingerprint
+        }
+        note("QAIC 還沒學到 fingerprint，basic_info 只帶 package（先按「查 app 清單」）")
+        return nil
+    }
+
+    /// 20/0 app list. First attempt sends no payload; pressing again sends
+    /// an empty payload, since the request shape is undocumented.
+    func qaicListApps() {
+        guard qaicReady() else { return }
+        qaicStatus = "查 app 清單中"
+        note("→ QAIC 20/0 查 app 清單（\(qaicListWithPayload ? "帶空 payload" : "無 payload")）")
+        sendCommand(Qaic.listCommand(withEmptyPayload: qaicListWithPayload), encrypted: true)
+        qaicListWithPayload.toggle()
+        armQaicTimeout("查清單 10 秒沒回 20/0。再按一次查清單（會換 payload 形式），並把 log 貼回來。")
+    }
+
+    /// 20/4 launch BandGPT on the band.
+    func qaicLaunch(identifierOverride: String) {
+        guard qaicReady() else { return }
+        let fingerprint = resolveFingerprint(override: identifierOverride)
+        qaicStatus = "啟動 BandGPT 中"
+        note("→ QAIC 20/4 launch BandGPT")
+        sendCommand(Qaic.launchCommand(fingerprint: fingerprint), encrypted: true)
+        armQaicTimeout("launch 10 秒沒回 20/6。手環上 BandGPT 有跳出來嗎？沒有先查清單學 fingerprint，或手動在手環打開 BandGPT。")
+    }
+
+    /// The Stage 2 test: 20/7 companion-online, then 20/8 one SF_HANDSHAKE
+    /// JSON; success = SF_HANDSHAKE_ACK back on 20/9. The app must be open
+    /// on the band or the message is lost — documented behaviour.
+    func qaicSendHandshake(identifierOverride: String) {
+        guard qaicReady() else { return }
+        let fingerprint = resolveFingerprint(override: identifierOverride)
+        qaicStatus = "送 SF_HANDSHAKE 中"
+        qaicAwaitingAck = true
+        note("QAIC 測試開始。請先在手環打開 BandGPT，app 沒開訊息會遺失。")
+        note("→ QAIC 20/7 companion 在線 status=1")
+        sendCommand(Qaic.statusCommand(fingerprint: fingerprint, online: true), encrypted: true)
+        let json = "{\"type\":\"SF_HANDSHAKE\",\"data\":{}}"
+        note("→ QAIC 20/8 送 JSON：\(json)")
+        sendCommand(Qaic.messageCommand(fingerprint: fingerprint, json: json), encrypted: true)
+        armQaicTimeout("10 秒沒在 20/9 收到 SF_HANDSHAKE_ACK。可能：BandGPT 沒在手環打開、fingerprint 不對。把 log 貼回來（dump 會顯示手環回了什麼）。")
+    }
+
+    private func armQaicTimeout(_ message: String) {
+        qaicTimeoutTask?.cancel()
+        qaicTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.qaicAwaitingAck = false
+            self.qaicStatus = "無回覆（看 log）"
+            self.note("✗ QAIC \(message)")
+        }
+    }
+
+    private func qaicReply(json: String, why: String) {
+        note("→ QAIC 20/8 回覆（\(why)）：\(json)")
+        sendCommand(Qaic.messageCommand(fingerprint: qaicFingerprint, json: json), encrypted: true)
+    }
+
+    private func learnFingerprint(package: String?, fingerprint: Data?, source: String) {
+        guard package == Qaic.packageName, let fingerprint, !fingerprint.isEmpty else { return }
+        if qaicFingerprint != fingerprint {
+            qaicFingerprint = fingerprint
+            qaicIdentifier = Qaic.hex(fingerprint)
+            note("✓ 從\(source)學到 BandGPT fingerprint（\(fingerprint.count) bytes）：\(Qaic.hex(fingerprint))")
+        }
+    }
+
+    /// Every type-20 packet: dump the field tree, parse per subtype, learn
+    /// the fingerprint, auto-answer 20/6 with 20/7 online, act on SF JSON.
+    private func handleQaic(subtype: UInt64, raw: Data) {
+        note("← QAIC 20/\(subtype) dump：\(Qaic.dump(raw))")
+        if let status = Qaic.responseStatus(raw) {
+            note("  回應 status(field100)=\(status)\(status == 0 ? "（成功）" : "")")
+        }
+        switch subtype {
+        case Qaic.Layout.listSubtype:
+            let apps = Qaic.parseAppList(raw)
+            if apps.isEmpty {
+                note("  20/0 清單解析到 0 個 app（看 dump 欄位）")
+            }
+            for app in apps {
+                note("  app：\(app.package) name=\(app.name ?? "?") ver=\(app.versionCode.map(String.init) ?? "?") fp=\(app.fingerprint.map { Qaic.hex($0) } ?? "無")")
+                learnFingerprint(package: app.package, fingerprint: app.fingerprint, source: "20/0 清單")
+            }
+            if apps.contains(where: { $0.package == Qaic.packageName }) {
+                qaicTimeoutTask?.cancel()
+                qaicStatus = "清單裡找到 BandGPT，sha 已學到"
+            } else if !apps.isEmpty {
+                qaicStatus = "清單沒有 BandGPT（手環裝了嗎？）"
+            }
+        case Qaic.Layout.launchedSubtype:
+            if let launched = Qaic.parseLaunched(raw) {
+                note("  20/6 launched：package=\(launched.package ?? "?") fp=\(launched.fingerprint.map { Qaic.hex($0) } ?? "無")")
+                learnFingerprint(package: launched.package, fingerprint: launched.fingerprint, source: "20/6")
+                if launched.package == Qaic.packageName {
+                    note("→ QAIC 20/7 回 companion 在線 status=1（開通道）")
+                    sendCommand(Qaic.statusCommand(fingerprint: qaicFingerprint, online: true), encrypted: true)
+                    qaicTimeoutTask?.cancel()
+                    qaicStatus = "BandGPT 已啟動，已回 20/7 在線"
+                }
+            }
+        case Qaic.Layout.incomingMessageSubtype, Qaic.Layout.messageSubtype:
+            if let message = Qaic.parseMessage(raw) {
+                note("  20/\(subtype) 訊息：package=\(message.package ?? "?") content=\(message.content ?? "（無法解 UTF-8）")")
+                learnFingerprint(package: message.package, fingerprint: message.fingerprint, source: "20/\(subtype)")
+                if let content = message.content {
+                    handleSfJson(content)
+                }
+            } else {
+                note("  20/\(subtype) 訊息解析失敗（看 dump）")
+                for entry in Qaic.strings(in: raw) {
+                    note("  字串[\(entry.path)] \(entry.text)")
+                    handleSfJson(entry.text)
+                }
+            }
+        default:
+            for entry in Qaic.strings(in: raw) {
+                note("  字串[\(entry.path)] \(entry.text)")
+            }
+        }
+    }
+
+    private func handleSfJson(_ text: String) {
+        guard let sf = Qaic.sfType(in: text) else { return }
+        qaicLastReply = text
+        switch sf {
+        case "SF_HANDSHAKE_ACK":
+            qaicTimeoutTask?.cancel()
+            qaicAwaitingAck = false
+            qaicStatus = "✓ BandGPT 回 ACK，QAIC 通了"
+            note("✓✓ Stage 2 成功：收到 SF_HANDSHAKE_ACK，JSON 有送進 BandGPT 並收到回覆")
+        case "SF_HANDSHAKE":
+            qaicTimeoutTask?.cancel()
+            qaicStatus = "✓ BandGPT 主動握手，已回 ACK"
+            note("✓ 收到 BandGPT 的 SF_HANDSHAKE（手環→手機方向通），回 ACK")
+            qaicReply(json: "{\"type\":\"SF_HANDSHAKE_ACK\",\"status\":\"OK\",\"data\":{}}", why: "回 SF_HANDSHAKE")
+        case "SF_PING":
+            note("← SF_PING，回 SF_PONG")
+            qaicReply(json: "{\"type\":\"SF_PONG\",\"status\":\"OK\",\"data\":{}}", why: "回 SF_PING")
+        case "SF_REQUEST":
+            qaicStatus = "收到 SF_REQUEST（Stage 3 代打 HTTPS）"
+            note("← 收到 SF_REQUEST，這是 Stage 3 代打 HTTPS 的入口，本版只記錄不回覆")
+        default:
+            note("← 收到 \(sf)")
+        }
     }
 
     /// Rank by name: the user's band is a Band 10. An old Band 9 Active may
@@ -267,9 +451,13 @@ final class BandLink: NSObject, ObservableObject {
         armTimeout(10, "握手無回應")
     }
 
-    private func handle(_ command: PBMessage) {
+    private func handle(_ command: PBMessage, raw: Data) {
         let type = command.varints[1] ?? 0
         let subtype = command.varints[2] ?? 0
+        if type == 20 {
+            handleQaic(subtype: subtype, raw: raw)
+            return
+        }
         switch (type, subtype) {
         case (MiAuth.commandTypeAuth, MiAuth.subtypeNonce):
             guard let verify = command.message(3)?.message(31),
@@ -300,7 +488,9 @@ final class BandLink: NSObject, ObservableObject {
             stage = .authenticated
             timeoutTask?.cancel()
             note("✓ 握手成功，讀電量")
+            note("Stage 2：自動查 app 清單學 BandGPT fingerprint；之後在手環打開 BandGPT，再按「送 SF_HANDSHAKE」")
             sendCommand(MiAuth.batteryCommand(), encrypted: true)
+            qaicListApps()
 
         case (2, 1):
             if let level = MiAuth.batteryLevel(command) {
@@ -309,7 +499,7 @@ final class BandLink: NSObject, ObservableObject {
                 note("✓ 電量 \(level)%\(charging == true ? "（充電中）" : "")")
             }
         default:
-            note("← \(type)/\(subtype)（Stage 1 不處理）")
+            note("← \(type)/\(subtype)（不處理）")
         }
     }
 
@@ -372,7 +562,7 @@ final class BandLink: NSObject, ObservableObject {
             body = MiCrypto.ctr(key: keys.decryptionKey, body)
         }
         guard channel == 1, let command = PBMessage(body) else { return }
-        handle(command)
+        handle(command, raw: body)
     }
 }
 

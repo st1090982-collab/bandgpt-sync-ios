@@ -1,17 +1,29 @@
-# BandGPT Sync（iOS）— Stage 1
+# BandGPT Sync（iOS）— Stage 2
 
 獨立 iOS App，目標是不用 AstroBox：BLE 直連小米手環 10、推設定給
 BandGPT 快應用（`com.mibandapp.bandgpt`）、代打 HTTPS。
 
-**Stage 1（目前）只驗證最小鏈路**：選 Mi Fitness 資料夾讀 AuthKey →
-BLE 連手環 → FE95 V2 session → nonce/HMAC 握手 → 讀電量。
-QAIC（type 20 家族）送 JSON 是 Stage 2，這一步不過後面不用做。
+**Stage 1 已實機成功**（2026-12-31，Band 10 E30B）：讀 AuthKey →
+BLE 連手環 → FE95 V2 session → nonce/HMAC 握手成功 → 電量 94%。
+
+**Stage 2（目前）QAIC 最小驗證**：握手後依序按「查 app 清單（學
+sha）」→「啟動 BandGPT（20/4）」→「送 SF_HANDSHAKE（20/7+20/8）」，
+成功 = 收到 `SF_HANDSHAKE_ACK`。送訊息前要在手環打開 BandGPT
+（app 沒開訊息遺失，這是已知行為）。type 20 欄位級格式不在公開
+文件裡，但公開欄位彙整（Freeband command map）＋ Gadgetbridge
+PR #7204/#7250 對 Band 10 的觀察已拼出結構：payload field 22；
+20/0 清單（package/fingerprint bytes/version/can_remove/name）；
+basic_info={package, fingerprint bytes}；20/4 launch=22→6；
+20/6 launched=22→5 basic_info（收到要回 20/7 status=1 開通道）；
+20/7=22→8、20/8 手機→手環訊息=22→9、20/9 手環→手機訊息同結構。
+App 依此實作並 dump 每一包 type 20 到診斷 log 供實機核對。
 
 ## 結構
 
 - `BandGPTSync/BandGPTSyncApp.swift` — SwiftUI 單頁（狀態／電量／診斷 log）
-- `BandGPTSync/Band/BandLink.swift` — 自寫最小 BLE 連結（掃描／接手已連線
-  手環、session、握手、電量、ACK/NACK 重送、逾時）
+- `BandGPTSync/Band/BandLink.swift` — 自寫最小 BLE 連結（掃描選裝置、
+  session、握手、電量、ACK/NACK 重送、逾時）＋ Stage 2 QAIC 流程
+- `BandGPTSync/Band/Qaic.swift` — type 20 編解碼（欄位事實來源見檔頭）
 - `BandGPTSync/Band/MiProtocol.swift`、`KeyStore.swift` — 改編自
   [Freeband](https://github.com/cobanov/freeband)（MIT，見
   `LICENSE-Freeband.txt`）：frame/CRC、protobuf 讀寫、HKDF/HMAC/AES-CCM/CTR、
