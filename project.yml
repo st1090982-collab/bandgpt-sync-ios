@@ -1,0 +1,39 @@
+name: BandGPTSync
+options:
+  bundleIdPrefix: com.mibandapp
+  developmentLanguage: zh-Hant
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  BandGPTSync:
+    type: application
+    platform: iOS
+    sources:
+      - path: BandGPTSync
+    info:
+      path: BandGPTSync/Info.plist
+      properties:
+        CFBundleDisplayName: BandGPT Sync
+        CFBundleDevelopmentRegion: zh-Hant
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSBluetoothAlwaysUsageDescription: BandGPT Sync 用藍牙直接連你的小米手環，推設定並代打 HTTPS。
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiredDeviceCapabilities: [bluetooth-le]
+        UIBackgroundModes: [bluetooth-central]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mibandapp.bandgptsync
+        PRODUCT_NAME: BandGPTSync
+        TARGETED_DEVICE_FAMILY: "1"
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+        CODE_SIGNING_ALLOWED: NO
